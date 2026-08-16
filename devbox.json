@@ -1,0 +1,20 @@
+{
+  "packages": [
+    "uv",
+    "python@latest",
+    "aws-cdk-cli@latest",
+    "awscli2",
+    "ssm-session-manager-plugin@latest",
+    "just@latest"
+  ],
+  "shell": {
+    "init_hook": [
+      "echo 'Welcome to devbox!' > /dev/null"
+    ],
+    "scripts": {
+      "test": [
+        "echo \"Error: no test specified\" && exit 1"
+      ]
+    }
+  }
+}

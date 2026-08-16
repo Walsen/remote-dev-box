@@ -1,0 +1,182 @@
+from aws_cdk import (
+    CfnOutput,
+    Stack,
+    Tags,
+    aws_ec2 as ec2,
+    aws_iam as iam,
+)
+from constructs import Construct
+
+# ---------------------------------------------------------------------------
+# Tunables. Change these if you want a bigger/smaller box.
+# ---------------------------------------------------------------------------
+# t4g.small: 2 vCPU / 2 GiB RAM, Graviton2 (arm64), burstable, on-demand
+# ~$0.0168/hr in us-east-1 (~$12/mo if left running 24/7, far less if you
+# stop it whenever you're not developing). Good default for a remote dev box
+# used interactively (editor, language servers, light builds).
+# Bump to T4G/MEDIUM (4 GiB RAM, ~$0.0336/hr) if t4g.small feels tight
+# (e.g. running local containers or a heavier LSP/build toolchain).
+INSTANCE_CLASS = ec2.InstanceClass.BURSTABLE4_GRAVITON
+INSTANCE_SIZE = ec2.InstanceSize.SMALL
+
+ROOT_VOLUME_SIZE_GB = 20  # gp3, cheapest EBS type per GB
+
+
+class RemoteBoxStack(Stack):
+    """
+    A single low-cost ARM64 (Graviton) EC2 instance meant to be used as a
+    remote development box for Kiro:
+
+    - No NAT Gateway / Elastic IP: the instance sits in a public subnet with
+      an auto-assigned public IP so it doesn't need a NAT Gateway to reach
+      the internet (NAT Gateways cost ~$32/mo just for existing, on top of
+      data charges -  not worth it for a single dev box).
+    - Primary remote access is via AWS Systems Manager Session Manager,
+      which tunnels SSH over IAM-authenticated, TLS-encrypted channels.
+      That means the Security Group does not need an inbound SSH rule at
+      all: nothing is exposed to the internet.
+    - An EC2 Key Pair is still generated (private key stored securely in
+      SSM Parameter Store) in case you want file transfer tools or IDE
+      remote extensions that expect a private key.
+    - Stop the instance whenever you're not using it (see README) to pay
+      only for the EBS volume while idle - compute billing stops
+      completely.
+    """
+
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+
+        # ------------------------------------------------------------------
+        # Network: minimal VPC, public subnet only, zero NAT gateways.
+        # ------------------------------------------------------------------
+        vpc = ec2.Vpc(
+            self,
+            "Vpc",
+            max_azs=1,
+            nat_gateways=0,
+            subnet_configuration=[
+                ec2.SubnetConfiguration(
+                    name="public",
+                    subnet_type=ec2.SubnetType.PUBLIC,
+                    cidr_mask=24,
+                )
+            ],
+        )
+
+        # ------------------------------------------------------------------
+        # Security group: no inbound rules by default. All remote access
+        # goes through SSM Session Manager, which doesn't need an open port.
+        # Optionally allow SSH from a specific CIDR via context, e.g.:
+        #   cdk deploy -c allowedSshCidr=203.0.113.4/32
+        # ------------------------------------------------------------------
+        security_group = ec2.SecurityGroup(
+            self,
+            "SecurityGroup",
+            vpc=vpc,
+            description="RemoteBox dev instance - no open inbound ports by default",
+            allow_all_outbound=True,
+        )
+
+        allowed_ssh_cidr = self.node.try_get_context("allowedSshCidr")
+        if allowed_ssh_cidr:
+            security_group.add_ingress_rule(
+                ec2.Peer.ipv4(allowed_ssh_cidr),
+                ec2.Port.tcp(22),
+                "Direct SSH from an explicitly allow-listed CIDR",
+            )
+
+        # ------------------------------------------------------------------
+        # IAM role: only what's needed for SSM Session Manager to work.
+        # ------------------------------------------------------------------
+        role = iam.Role(
+            self,
+            "InstanceRole",
+            assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
+            description="RemoteBox dev instance role - SSM Session Manager access only",
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name(
+                    "AmazonSSMManagedInstanceCore"
+                )
+            ],
+        )
+
+        # ------------------------------------------------------------------
+        # Key pair for SSH (private key auto-stored in SSM Parameter Store
+        # at /ec2/keypair/{key_pair_id}). Useful for scp/rsync or IDE remote
+        # extensions that want a private key even when tunneling over SSM.
+        # ------------------------------------------------------------------
+        key_pair = ec2.KeyPair(
+            self,
+            "KeyPair",
+            type=ec2.KeyPairType.ED25519,
+            format=ec2.KeyPairFormat.PEM,
+        )
+
+        # ------------------------------------------------------------------
+        # The instance itself: ARM64 (Graviton) Amazon Linux 2023, gp3 root
+        # volume, IMDSv2 enforced.
+        # ------------------------------------------------------------------
+        instance = ec2.Instance(
+            self,
+            "Instance",
+            vpc=vpc,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
+            instance_type=ec2.InstanceType.of(INSTANCE_CLASS, INSTANCE_SIZE),
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(
+                cpu_type=ec2.AmazonLinuxCpuType.ARM_64,
+            ),
+            security_group=security_group,
+            role=role,
+            key_pair=key_pair,
+            require_imdsv2=True,
+            associate_public_ip_address=True,
+            # Standard (not "unlimited") burst credits so a spike in usage
+            # can never generate surprise CPU-credit charges.
+            credit_specification=ec2.CpuCredits.STANDARD,
+            block_devices=[
+                ec2.BlockDevice(
+                    device_name="/dev/xvda",
+                    volume=ec2.BlockDeviceVolume.ebs(
+                        ROOT_VOLUME_SIZE_GB,
+                        volume_type=ec2.EbsDeviceVolumeType.GP3,
+                        delete_on_termination=True,
+                    ),
+                )
+            ],
+            instance_name="remote-box",
+        )
+
+        Tags.of(instance).add("Purpose", "kiro-remote-dev")
+
+        # ------------------------------------------------------------------
+        # Outputs
+        # ------------------------------------------------------------------
+        CfnOutput(
+            self,
+            "InstanceId",
+            value=instance.instance_id,
+            description="Use with: aws ec2 start-instances / stop-instances --instance-ids <id>",
+        )
+        CfnOutput(
+            self,
+            "PublicDnsName",
+            value=instance.instance_public_dns_name,
+            description="Public DNS name (only resolves while the instance is running)",
+        )
+        CfnOutput(
+            self,
+            "SsmStartSessionCommand",
+            value=f"aws ssm start-session --target {instance.instance_id}",
+            description="Open an interactive shell over SSM (no SSH key or open port needed)",
+        )
+        CfnOutput(
+            self,
+            "PrivateKeyParameter",
+            value=key_pair.private_key.parameter_name,
+            description=(
+                "SSM parameter holding the generated private key. Retrieve with: "
+                "aws ssm get-parameter --name <value> --with-decryption "
+                "--query Parameter.Value --output text > remote-box.pem "
+                "&& chmod 400 remote-box.pem"
+            ),
+        )

@@ -1,0 +1,15 @@
+[project]
+name = "remote-box"
+version = "0.1.0"
+description = "CDK app that provisions a low-cost ARM64 EC2 dev box for remote Kiro development"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aws-cdk-lib==2.265.0",
+    "constructs>=10.0.0,<11.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+import os
+
+import aws_cdk as cdk
+
+from remote_box.remote_box_stack import RemoteBoxStack
+
+app = cdk.App()
+
+RemoteBoxStack(
+    app,
+    "RemoteBoxStack",
+    env=cdk.Environment(
+        account=os.getenv("CDK_DEFAULT_ACCOUNT"),
+        region=os.getenv("CDK_DEFAULT_REGION", "us-east-1"),
+    ),
+)
+
+app.synth()
