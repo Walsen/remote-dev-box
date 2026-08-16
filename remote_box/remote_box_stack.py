@@ -4,6 +4,7 @@ from aws_cdk import (
     Tags,
     aws_ec2 as ec2,
     aws_iam as iam,
+    aws_scheduler as scheduler,
 )
 from constructs import Construct
 
@@ -20,6 +21,13 @@ INSTANCE_CLASS = ec2.InstanceClass.BURSTABLE4_GRAVITON
 INSTANCE_SIZE = ec2.InstanceSize.SMALL
 
 ROOT_VOLUME_SIZE_GB = 20  # gp3, cheapest EBS type per GB
+
+# Auto-stop schedule: every day at 12:00 in Bolivia time (America/La_Paz,
+# fixed UTC-4, no DST - so no seasonal drift to worry about). Purely a
+# safety net for forgetting to stop the box yourself; it does not replace
+# `just stop`.
+AUTO_STOP_SCHEDULE_EXPRESSION = "cron(0 12 * * ? *)"
+AUTO_STOP_TIMEZONE = "America/La_Paz"
 
 
 class RemoteBoxStack(Stack):
@@ -147,6 +155,48 @@ class RemoteBoxStack(Stack):
         )
 
         Tags.of(instance).add("Purpose", "kiro-remote-dev")
+
+        # ------------------------------------------------------------------
+        # Auto-stop schedule: EventBridge Scheduler calls the EC2
+        # StopInstances API directly via a "universal target" - no Lambda,
+        # no custom code to maintain. Scoped IAM role can only stop this
+        # one instance.
+        # ------------------------------------------------------------------
+        scheduler_role = iam.Role(
+            self,
+            "AutoStopSchedulerRole",
+            assumed_by=iam.ServicePrincipal(
+                "scheduler.amazonaws.com",
+                conditions={
+                    "StringEquals": {"aws:SourceAccount": self.account},
+                },
+            ),
+            description="Lets EventBridge Scheduler stop the RemoteBox instance on a schedule",
+        )
+        scheduler_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=["ec2:StopInstances"],
+                resources=[
+                    f"arn:{self.partition}:ec2:{self.region}:{self.account}:instance/{instance.instance_id}"
+                ],
+            )
+        )
+
+        scheduler.CfnSchedule(
+            self,
+            "AutoStopSchedule",
+            description="Stop the RemoteBox instance every day at 12:00 Bolivia time",
+            schedule_expression=AUTO_STOP_SCHEDULE_EXPRESSION,
+            schedule_expression_timezone=AUTO_STOP_TIMEZONE,
+            flexible_time_window=scheduler.CfnSchedule.FlexibleTimeWindowProperty(
+                mode="OFF"
+            ),
+            target=scheduler.CfnSchedule.TargetProperty(
+                arn="arn:aws:scheduler:::aws-sdk:ec2:stopInstances",
+                role_arn=scheduler_role.role_arn,
+                input=f'{{"InstanceIds":["{instance.instance_id}"]}}',
+            ),
+        )
 
         # ------------------------------------------------------------------
         # Outputs

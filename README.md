@@ -128,8 +128,22 @@ just start
 just status   # check current state (running/stopped)
 ```
 
-Or do it from the EC2 console. Consider setting up an EventBridge scheduled
-rule or a Lambda to auto-stop it overnight if you tend to forget.
+Or do it from the EC2 console.
+
+### Automatic daily stop
+
+The stack also deploys an **EventBridge Scheduler** rule that stops the
+instance every day at **12:00 (noon), Bolivia time** (`America/La_Paz`,
+fixed UTC-4, no DST) as a safety net for when you forget. It calls the EC2
+`StopInstances` API directly (a "universal target") - no Lambda function
+involved, and the IAM role behind it can only stop this one instance.
+
+This is a backstop, not a replacement for `just stop` - if you're still
+working past noon Bolivia time, the instance will be stopped out from under
+you. Adjust `AUTO_STOP_SCHEDULE_EXPRESSION` / `AUTO_STOP_TIMEZONE` in
+`remote_box/remote_box_stack.py` and redeploy if you want a different time
+or want to remove it (delete the `AutoStopSchedulerRole` and
+`AutoStopSchedule` resources).
 
 ## Tear down
 
