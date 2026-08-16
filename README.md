@@ -5,22 +5,22 @@ as a remote development box for Kiro.
 
 ## Instance type
 
-Default: **`t4g.small`** (2 vCPU, 2 GiB RAM, Graviton2/arm64, burstable).
+Default: **`t4g.xlarge`** (4 vCPU, 16 GiB RAM, Graviton2/arm64, burstable).
 
-- On-demand price in `us-east-1`: ~$0.0168/hr -> ~$12.26/mo if left running
-  24/7. Since you'll stop it when idle, actual cost is usually a couple of
-  dollars a month plus ~$1.60/mo for the 20 GiB gp3 root volume (storage is
-  billed even while stopped, compute is not).
+- On-demand price in `us-east-1`: ~$0.1344/hr -> ~$98/mo if left running
+  24/7. Since you'll stop it when idle, actual cost tracks however many
+  hours it's actually running, plus ~$1.60/mo for the 20 GiB gp3 root
+  volume (storage is billed even while stopped, compute is not).
 - Why `t4g` over `t3`/`t3a`: same burstable model, but Graviton (arm64) is
   roughly 10-20% cheaper per vCPU/hour than the x86 equivalent, which matches
   the ARM64 requirement anyway.
-- Why `small` over `micro`: an IDE/language server workload (Kiro remote
-  editing, LSPs, git, occasional builds) tends to need more than the 1 GiB
-  RAM `t4g.micro` gives you. `t4g.small`'s 2 GiB is a safer baseline without
-  paying much more.
-- If it feels tight (e.g. running containers or heavier builds), bump
-  `INSTANCE_SIZE` in `remote_box/remote_box_stack.py` to
-  `ec2.InstanceSize.MEDIUM` (4 GiB RAM, ~$0.0336/hr).
+- Why `xlarge`: started at `t4g.small` (2 GiB RAM), but that ran out of
+  memory (OOM-killed a process) running `dnf update` alongside Kiro's remote
+  language servers. Sized up to `xlarge` for enough headroom to use this box
+  both as an interactive dev box and as a kirocrew worker at the same time.
+- If it's still tight, or you want to size back down for a lighter/cheaper
+  box, adjust `INSTANCE_SIZE` in `remote_box/remote_box_stack.py`
+  (`ec2.InstanceSize.SMALL`/`MEDIUM`/`LARGE`/`XLARGE`) and redeploy.
 
 ## What gets created
 
@@ -37,6 +37,9 @@ Default: **`t4g.small`** (2 vCPU, 2 GiB RAM, Graviton2/arm64, burstable).
   addition to Session Manager).
 - The instance itself: latest Amazon Linux 2023 (arm64), IMDSv2 enforced,
   standard (non-"unlimited") CPU credits, 20 GiB gp3 root volume.
+- A 2 GiB swap file (`/swapfile`), provisioned idempotently via UserData on
+  first boot, with `vm.swappiness=10` so it's a safety net against the OOM
+  killer rather than something the kernel reaches for proactively.
 
 ## Prerequisites
 

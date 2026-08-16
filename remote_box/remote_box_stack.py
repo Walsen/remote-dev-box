@@ -11,16 +11,22 @@ from constructs import Construct
 # ---------------------------------------------------------------------------
 # Tunables. Change these if you want a bigger/smaller box.
 # ---------------------------------------------------------------------------
-# t4g.small: 2 vCPU / 2 GiB RAM, Graviton2 (arm64), burstable, on-demand
-# ~$0.0168/hr in us-east-1 (~$12/mo if left running 24/7, far less if you
-# stop it whenever you're not developing). Good default for a remote dev box
-# used interactively (editor, language servers, light builds).
-# Bump to T4G/MEDIUM (4 GiB RAM, ~$0.0336/hr) if t4g.small feels tight
-# (e.g. running local containers or a heavier LSP/build toolchain).
+# t4g.xlarge: 4 vCPU / 16 GiB RAM, Graviton2 (arm64), burstable, on-demand
+# ~$0.1344/hr in us-east-1 (~$98/mo if left running 24/7). Sized up from
+# t4g.small (2 GiB RAM) after that ran out of memory mid `dnf update` while
+# also running Kiro's remote language servers - and to have enough headroom
+# to double as a kirocrew worker alongside interactive dev use.
+# Stop the instance when idle (see justfile / auto-stop schedule below) to
+# avoid paying the on-demand rate around the clock.
 INSTANCE_CLASS = ec2.InstanceClass.BURSTABLE4_GRAVITON
-INSTANCE_SIZE = ec2.InstanceSize.SMALL
+INSTANCE_SIZE = ec2.InstanceSize.XLARGE
 
 ROOT_VOLUME_SIZE_GB = 20  # gp3, cheapest EBS type per GB
+
+# Swap file size. Acts as a safety net against the OOM killer (e.g. `dnf
+# update` competing with Kiro's remote language servers for RAM) rather
+# than a substitute for right-sizing the instance.
+SWAP_SIZE_GB = 2
 
 # Auto-stop schedule: every day at 12:00 in Bolivia time (America/La_Paz,
 # fixed UTC-4, no DST - so no seasonal drift to worry about). Purely a
@@ -121,6 +127,24 @@ class RemoteBoxStack(Stack):
         )
 
         # ------------------------------------------------------------------
+        # UserData: provision a swap file on first boot. Idempotent (checks
+        # for /swapfile before creating it) so it's safe across reboots and
+        # doesn't fight with anything set up manually on a running box.
+        # ------------------------------------------------------------------
+        user_data = ec2.UserData.for_linux()
+        user_data.add_commands(
+            "if [ ! -f /swapfile ]; then",
+            f"  fallocate -l {SWAP_SIZE_GB}G /swapfile",
+            "  chmod 600 /swapfile",
+            "  mkswap /swapfile",
+            "  swapon /swapfile",
+            "  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab",
+            "  echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf",
+            "  sysctl vm.swappiness=10",
+            "fi",
+        )
+
+        # ------------------------------------------------------------------
         # The instance itself: ARM64 (Graviton) Amazon Linux 2023, gp3 root
         # volume, IMDSv2 enforced.
         # ------------------------------------------------------------------
@@ -138,6 +162,7 @@ class RemoteBoxStack(Stack):
             key_pair=key_pair,
             require_imdsv2=True,
             associate_public_ip_address=True,
+            user_data=user_data,
             # Standard (not "unlimited") burst credits so a spike in usage
             # can never generate surprise CPU-credit charges.
             credit_specification=ec2.CpuCredits.STANDARD,
